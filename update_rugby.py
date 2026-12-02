@@ -394,6 +394,153 @@ def read_matches(driver):
     return matches
 
 
+
+def normalize_match_minute(value):
+    """Convert Rugby365 minutes such as 80+6' to elapsed minute 86."""
+    value = clean(value).replace("’", "'")
+    m = re.search(r"(\d{1,3})(?:\+(\d{1,2}))?", value)
+    if not m:
+        return None
+    return int(m.group(1)) + int(m.group(2) or 0)
+
+
+def read_key_event_scores(driver):
+    """
+    Read the real score snapshots shown in Rugby365 Key Events.
+    Each snapshot records the score after an event for the home/away side.
+    """
+    try:
+        raw_events = driver.execute_script("""
+            const root = document.querySelector(".mc-key-events");
+            if (!root) return [];
+
+            return [...root.querySelectorAll(".events .event")]
+                .filter(ev => !ev.classList.contains("line")
+                           && !ev.classList.contains("interval"))
+                .map(ev => {
+                    const result = [];
+                    for (const sideName of ["home", "away"]) {
+                        const side = ev.querySelector(".side." + sideName);
+                        if (!side) continue;
+
+                        for (const entry of [...side.children]) {
+                            const nameEl = entry.querySelector(".name");
+                            const name = nameEl?.textContent.trim() || "";
+                            const detailEl = nameEl?.nextElementSibling || entry.children[1];
+                            const minute = detailEl?.querySelector("span")?.textContent.trim() || "";
+
+                            // Read the score separately from the minute.
+                            // Rugby365 places the minute before or after the score
+                            // depending on the home/away layout. Removing the
+                            // minute span prevents values such as 5-39' being
+                            // misread as a score of 5-39.
+                            const scoreClone = detailEl ? detailEl.cloneNode(true) : null;
+                            if (scoreClone) {
+                                scoreClone.querySelectorAll("span").forEach(span => span.remove());
+                            }
+                            const scoreText = scoreClone ? scoreClone.textContent.trim() : "";
+
+                            result.push({
+                                side: sideName,
+                                name,
+                                scoreText,
+                                minute,
+                                eventClasses: [...ev.classList],
+                                iconClasses: [...ev.querySelectorAll(".icons .icon")]
+                                    .flatMap(icon => [...icon.classList])
+                                    .filter(c => c !== "icon")
+                            });
+                        }
+                    }
+                    return result;
+                }).flat();
+        """) or []
+
+        points = []
+        for item in raw_events:
+            # scoreText is already separated from the minute in JavaScript.
+            # Require the whole value to be a score; never search combined text.
+            score_text = clean(item.get("scoreText", ""))
+            score_match = re.fullmatch(r"(\d{1,3})\s*-\s*(\d{1,3})", score_text)
+            if not score_match:
+                continue
+
+            minute_text = item.get("minute") or ""
+            if not minute_text:
+                # No reliable minute was supplied for this DOM entry;
+                # skip it rather than guessing from combined text.
+                continue
+
+            elapsed = normalize_match_minute(minute_text)
+            if elapsed is None:
+                continue
+
+            points.append({
+                "minute": elapsed,
+                "minute_text": clean(minute_text),
+                "home_score": int(score_match.group(1)),
+                "away_score": int(score_match.group(2)),
+                "side": item.get("side", ""),
+                "player": clean(item.get("name", "")),
+                "event_classes": item.get("eventClasses", []),
+                "icon_classes": item.get("iconClasses", [])
+            })
+
+        # Rugby365 places newest events first. Sorting by minute and then
+        # total score puts same-minute try/conversion snapshots in score order.
+        points.sort(key=lambda p: (p["minute"],
+                                   p["home_score"] + p["away_score"]))
+        return points
+
+    except Exception as e:
+        print("KEY EVENT SCORE ERROR:", str(e))
+        return []
+
+
+def attach_running_scores(lines, score_points):
+    """Append the latest verified score to each commentary line."""
+    if not lines or not score_points:
+        return lines
+
+    result = []
+    for line in lines:
+        minute_match = re.match(r"^\s*(\d{1,3}(?:\+\d{1,2})?['’]?)\s*(.*)$", line)
+        if not minute_match:
+            result.append(line)
+            continue
+
+        commentary_minute = normalize_match_minute(minute_match.group(1))
+        if commentary_minute is None:
+            result.append(line)
+            continue
+
+        eligible = [p for p in score_points if p["minute"] <= commentary_minute]
+        if not eligible:
+            result.append(line)
+            continue
+
+        # When several scoring events share a minute, prefer the player
+        # mentioned in the commentary. Otherwise use the latest score
+        # snapshot available at that minute.
+        same_minute = [p for p in eligible if p["minute"] == commentary_minute]
+        selected = None
+        if same_minute:
+            comment_text = (minute_match.group(2) or "").lower()
+            for point in same_minute:
+                player = point.get("player", "").lower()
+                if player and player in comment_text:
+                    selected = point
+                    break
+        if selected is None:
+            selected = eligible[-1]
+
+        result.append(
+            f"{line} [Score: {selected['home_score']} - {selected['away_score']}]"
+        )
+
+    return result
+
+
 def add_commentary(driver, match):
     try:
         driver.get(match["url"])
@@ -405,6 +552,26 @@ def add_commentary(driver, match):
         )
 
         time.sleep(2)
+
+        # Open all Rugby365 Key Events so their score snapshots are available.
+        try:
+            for _ in range(10):
+                key_button = driver.execute_script("""
+                    const root = document.querySelector(".mc-key-events");
+                    if (!root) return null;
+                    const button = root.querySelector(".more-button .button");
+                    return button && /show more/i.test(button.innerText)
+                        ? button : null;
+                """)
+                if key_button is None:
+                    break
+                driver.execute_script("arguments[0].click();", key_button)
+                time.sleep(0.8)
+        except Exception as e:
+            print("KEY EVENTS EXPAND ERROR:", str(e))
+
+        score_points = read_key_event_scores(driver)
+        print("KEY EVENT SCORE SNAPSHOTS:", len(score_points))
 
         def get_live_box():
             return driver.execute_script("""
@@ -534,6 +701,9 @@ def add_commentary(driver, match):
                 if text:
                     lines.append(text)
 
+        # Add a verified running score to each commentary item where
+        # Rugby365 provides a score snapshot for that point in the match.
+        lines = attach_running_scores(lines, score_points)
         match["commentary"] = lines
 
         print(
