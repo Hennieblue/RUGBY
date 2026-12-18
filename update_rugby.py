@@ -33,7 +33,7 @@ def send_notification(title, body):
         "app_id": app_id,
         "target_channel": "push",
         "include_subscription_ids": [
-            "77a05081-70d1-4eaf-a3b4-5094d1cf829f"
+            "ef80ae9b-40f5-4d25-b9d5-11b1013dea81"
         ],
         "headings": {
             "en": title
