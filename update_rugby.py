@@ -394,6 +394,48 @@ def read_matches(driver):
     return matches
 
 
+def add_upcoming_kickoff(driver, match):
+    """Lees die afskoptyd van die wedstryd se eie Rugby365-blad."""
+    try:
+        driver.get(match["url"])
+        WebDriverWait(driver, 20).until(
+            EC.presence_of_element_located((By.TAG_NAME, "body"))
+        )
+        time.sleep(1.5)
+        page_text = clean(driver.find_element(By.TAG_NAME, "body").text)
+
+        found = re.search(
+            r"\bKick[- ]?off\s*:\s*(\d{1,2}:\d{2}\s*(?:am|pm)?)\b",
+            page_text,
+            re.I
+        )
+        if found:
+            match["kickoff"] = clean(found.group(1))
+            print(
+                "UPCOMING KICKOFF FOUND:",
+                match["home"],
+                "vs",
+                match["away"],
+                "-",
+                match["kickoff"]
+            )
+        else:
+            print(
+                "UPCOMING KICKOFF NOT FOUND:",
+                match["home"],
+                "vs",
+                match["away"]
+            )
+
+    except Exception as e:
+        print(
+            "UPCOMING KICKOFF ERROR:",
+            match.get("home", ""),
+            "vs",
+            match.get("away", ""),
+            str(e)[:150]
+        )
+
 def add_commentary(driver, match):
     try:
         driver.get(match["url"])
@@ -569,8 +611,13 @@ def main():
 
         matches = read_matches(driver)
 
-        # Lees Rugby365 se Key Events vir LIVE en FINISHED wedstryde.
-        # Upcoming wedstryde word nie besoek nie.
+        # FASE 1: Lees die afskoptyd van komende wedstryde se eie bladsye.
+        # Geen nuwe 60-minute-kennisgewing word in hierdie toetsfase gestuur nie.
+        for match in matches:
+            if match["status"] == "UPCOMING":
+                add_upcoming_kickoff(driver, match)
+
+        # Bestaande kommentaar vir LIVE en FINISHED wedstryde bly onveranderd.
         for match in matches:
             if match["status"] in ("LIVE", "FINISHED"):
                 add_commentary(driver, match)
