@@ -214,10 +214,13 @@
         );
 
         b.innerHTML=
-          m.home+" "+w.against+" "+m.away+
+          escapeHtml(m.home)+" "+w.against+" "+escapeHtml(m.away)+
           '<span class="score">'+
-          statusText(m.status,w)+": "+m.score+
-          "</span>";
+          statusText(m.status,w)+": "+escapeHtml(m.score)+
+          "</span>"+
+          (m.status==="UPCOMING" && m.kickoff
+            ? '<span class="score">'+w.kickoff+": "+escapeHtml(m.kickoff)+"</span>"
+            : "");
 
         const d=document.createElement("section");
 
