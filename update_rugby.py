@@ -282,6 +282,29 @@ def read_matches(driver):
 
     time.sleep(1)
 
+    # Rugby365 wys die gekose wedstryddatum bo-aan die wedstrydlys,
+    # byvoorbeeld: Saturday, 19 December 2026.
+    page_text = clean(driver.find_element(By.TAG_NAME, "body").text)
+    fixture_date = ""
+    date_match = re.search(
+        r"\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+"
+        r"\d{1,2}\s+"
+        r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+        r"\s+\d{4}\b",
+        page_text,
+        re.I
+    )
+    if date_match:
+        try:
+            fixture_date = datetime.strptime(
+                date_match.group(0).replace(",", ""),
+                "%A %d %B %Y"
+            ).date().isoformat()
+        except ValueError:
+            fixture_date = ""
+
+    print("FIXTURES PAGE DATE:", fixture_date or "NOT FOUND")
+
     matches = []
     seen = set()
 
@@ -379,6 +402,7 @@ def read_matches(driver):
                 "home": home,
                 "away": away,
                 "kickoff": kickoff,
+                "date": fixture_date,
                 "status": status,
                 "score": score,
                 "url": href,
@@ -435,6 +459,71 @@ def add_upcoming_kickoff(driver, match):
             match.get("away", ""),
             str(e)[:150]
         )
+
+def test_kickoff_alerts(matches):
+    """Bereken 60-minuut-waarskuwings; stuur geen push-kennisgewings."""
+    now = datetime.now(SA)
+    window_end = now.timestamp() + 60 * 60
+
+    print("KICKOFF ALERT DRY-RUN: ON - NO PUSH NOTIFICATIONS SENT")
+
+    for match in matches:
+        if match.get("status") != "UPCOMING":
+            continue
+
+        date_text = match.get("date", "")
+        kickoff = clean(match.get("kickoff", ""))
+
+        if not date_text or not kickoff:
+            print(
+                "DRY-RUN SKIPPED (DATE OR KICKOFF MISSING):",
+                match.get("home", ""), "vs", match.get("away", ""),
+                "| date:", date_text or "missing",
+                "| kickoff:", kickoff or "missing"
+            )
+            continue
+
+        parsed_time = None
+        for fmt in ("%I:%M%p", "%I:%M %p", "%H:%M"):
+            try:
+                candidate = kickoff.upper()
+                if fmt == "%I:%M%p":
+                    candidate = re.sub(r"\s+", "", candidate)
+                elif fmt == "%I:%M %p":
+                    candidate = re.sub(r"(?i)(am|pm)$", r" \1", candidate)
+                parsed_time = datetime.strptime(candidate, fmt).time()
+                break
+            except ValueError:
+                continue
+
+        if parsed_time is None:
+            print(
+                "DRY-RUN SKIPPED (TIME FORMAT NOT RECOGNIZED):",
+                match.get("home", ""), "vs", match.get("away", ""),
+                "|", kickoff
+            )
+            continue
+
+        try:
+            match_day = datetime.strptime(date_text, "%Y-%m-%d").date()
+        except ValueError:
+            print(
+                "DRY-RUN SKIPPED (DATE FORMAT NOT RECOGNIZED):",
+                match.get("home", ""), "vs", match.get("away", ""),
+                "|", date_text
+            )
+            continue
+
+        kickoff_dt = datetime.combine(match_day, parsed_time, tzinfo=SA)
+        seconds_left = (kickoff_dt - now).total_seconds()
+
+        if 0 < seconds_left <= 60 * 60:
+            print(
+                "DRY-RUN WOULD NOTIFY:",
+                match.get("home", ""), "vs", match.get("away", ""),
+                "| kickoff:", kickoff_dt.strftime("%Y-%m-%d %H:%M SAST"),
+                "| minutes remaining:", int(seconds_left // 60)
+            )
 
 def add_commentary(driver, match):
     try:
@@ -616,6 +705,10 @@ def main():
         for match in matches:
             if match["status"] == "UPCOMING":
                 add_upcoming_kickoff(driver, match)
+
+        # FASE 2 TOETS: bereken waarskuwings met wedstryddatum + afskoptyd.
+        # DRY-RUN: geen nuwe iPhone-kennisgewings word gestuur nie.
+        test_kickoff_alerts(matches)
 
         # Bestaande kommentaar vir LIVE en FINISHED wedstryde bly onveranderd.
         for match in matches:
